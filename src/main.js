@@ -75,6 +75,7 @@ async function ouvrirBoite() {
   else if (invitation && await lireDoc(docBoite(invitation.boite))) await changerDeBoite(invitation.boite, false);
   else boiteId = await creerBoite();
   invitationEnAttente = invitation && invitation.boite !== boiteId ? invitation : null;
+  boite = await lireDoc(docBoite()).catch(() => null);
   await setDoc(docBoite(), { membres: { [utilisateur.uid]: moi() } }, { merge: true }).catch(() => {});   // nom et photo à jour
 }
 
@@ -513,6 +514,32 @@ function liberEcran() { veutEcran = false; if (verrouEcran) { verrouEcran.releas
 // Android relâche le verrou quand l'appli passe en arrière-plan : on le reprend au retour.
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && veutEcran && !verrouEcran && route().v === "recette") bloquerEcran(); });
 
+/* ---------- Instagram : publication récupérée par notre serveur (Cloudflare + Apify) ---------- */
+const serveurInstagram = () => String(boite?.serveurInstagram || "").replace(/\/+$/, "");
+const estInstagram = u => /^https?:\/\/(www\.)?instagram\.com\/(p|reel|reels|tv)\//i.test(String(u || "").trim());
+
+async function recupererInstagram(lien, signal) {
+  const base = serveurInstagram();
+  const jeton = await utilisateur.getIdToken();
+  let rep;
+  try {
+    rep = await fetch(base + "/instagram", { method: "POST", signal, headers: { "Content-Type": "application/json", Authorization: "Bearer " + jeton }, body: JSON.stringify({ url: lien }) });
+  } catch (e) {
+    if (e.name === "AbortError") throw new ErreurRecette("Retranscription arrêtée.");
+    throw new ErreurRecette("Le serveur Instagram ne répond pas. Vérifiez son adresse dans Réglages, ou ajoutez une capture.");
+  }
+  const d = await rep.json().catch(() => ({}));
+  if (!d.ok) throw new ErreurRecette((d.message || "Publication non récupérée.") + " Ajoutez plutôt une capture d'écran.");
+  const images = [];
+  for (const [i, u] of (d.images || []).entries()) {
+    try {
+      const r = await fetch(base + "/image?u=" + encodeURIComponent(u), { signal, headers: { Authorization: "Bearer " + jeton } });
+      if (r.ok) { const b = await r.blob(); images.push(new File([b], `instagram-${i + 1}.jpg`, { type: b.type || "image/jpeg" })); }
+    } catch {}
+  }
+  return { legende: d.legende || "", images, video: !!d.video, lien: d.lien || lien };
+}
+
 /* ---------- vue : ajouter ---------- */
 function vueAjouter() {
   const cle = lire("cle-api");
@@ -520,6 +547,8 @@ function vueAjouter() {
     <h1 class="titre">Ajouter une recette</h1>
     ${cle ? "" : `<p class="note">Pour retranscrire, il faut d'abord enregistrer votre clé API Claude dans <a href="#reglages">Réglages</a>.</p>`}
     <div class="carton">
+      <div class="field"><label for="url">Lien de la publication <span class="hint">${serveurInstagram() ? "(Instagram : la recette est récupérée toute seule)" : "(facultatif)"}</span></label>
+        <input type="url" id="url" placeholder="https://www.instagram.com/…" value="${esc(brouillon.url)}" autocomplete="off"></div>
       <label class="photo">📷 Choisir des captures d'écran<br><span class="hint">ou partagez-les depuis la Galerie : Partager → Ma Boîte à Recettes</span>
         <input type="file" id="fichiers" accept="image/*" multiple></label>
       <div class="vignettes" id="vignettes"></div>
@@ -528,15 +557,13 @@ function vueAjouter() {
       <div class="field"><span class="lbl">Photo du plat <span class="hint">(facultatif : votre photo, ou une capture de l'image du plat)</span></span>
         <div class="row"><label class="btn discret fichier">📷 ${brouillon.photo ? "Changer la photo" : "Choisir une photo"}<input type="file" id="photo-plat" accept="image/*"></label>
         <span id="photo-apercu">${brouillon.photo ? `<img class="mini" src="${URL.createObjectURL(brouillon.photo)}" alt="Photo choisie">` : ""}</span></div></div>
-      <div class="field"><label for="url">Lien de la publication <span class="hint">(facultatif)</span></label>
-        <input type="url" id="url" placeholder="https://www.instagram.com/…" value="${esc(brouillon.url)}" autocomplete="off"></div>
       <div class="row">
         <button class="btn plein" id="go" ${cle ? "" : "disabled"}>✍️ Retranscrire et classer</button>
         <button class="btn discret" id="stop" hidden>Arrêter</button>
       </div>
       <p class="statut" id="statut" role="status"></p>
     </div>
-    <p class="sous">Les vidéos ne sont pas lues : si la recette n'est dite qu'à l'oral, faites une capture de l'écran où elle s'affiche.</p>
+    <p class="sous">Le son des vidéos n'est pas écouté : si la recette n'est dite qu'à l'oral, faites une capture de l'écran où elle s'affiche.</p>
   </section>`;
   majVignettes();
   $("#texte").oninput = e => { brouillon.texte = e.target.value; };
@@ -552,6 +579,12 @@ function vueAjouter() {
   };
   $("#stop").onclick = () => ctl?.abort();
   $("#go").onclick = lancerRetranscription;
+  // Lien reçu par « Partager » depuis Instagram : on lance tout seul si possible
+  if (brouillon.auto) {
+    brouillon.auto = false;
+    if (cle && serveurInstagram() && estInstagram(brouillon.url)) lancerRetranscription();
+    else setTimeout(() => toast("Lien reçu. Ajoutez une capture de la recette ou collez son texte."), 600);
+  }
 }
 function ajouterImages(liste) {
   for (const f of liste) if (f.type.startsWith("image/") && brouillon.images.length < 6) brouillon.images.push(f);
@@ -569,14 +602,27 @@ document.addEventListener("paste", e => {
 
 async function lancerRetranscription() {
   const st = $("#statut");
-  const url = brouillon.url.trim(), texte = brouillon.texte.trim(), images = [...brouillon.images];
+  let url = brouillon.url.trim(), texte = brouillon.texte.trim(), images = [...brouillon.images];
+  const viaInstagram = !texte && !images.length && estInstagram(url) && !!serveurInstagram();
   st.className = "statut";
-  if (!texte && !images.length) { st.className = "statut err"; st.textContent = "Ajoutez une capture d'écran ou collez le texte de la publication."; return; }
+  if (!texte && !images.length && !viaInstagram) { st.className = "statut err"; st.textContent = serveurInstagram() ? "Collez un lien Instagram, ajoutez une capture d'écran ou collez le texte de la publication." : "Ajoutez une capture d'écran ou collez le texte de la publication."; return; }
   ctl = new AbortController();
   $("#go").disabled = true; $("#stop").hidden = false;
-  st.textContent = "Claude lit la publication… (10 à 40 secondes)";
+  let video = false;
   try {
-    const res = await retranscrire({ cle: lire("cle-api"), modele: lire("modele") || "precis", url, texte, images, signal: ctl.signal });
+    if (viaInstagram) {
+      st.textContent = "Récupération de la publication Instagram… (10 à 60 secondes)";
+      const pub = await recupererInstagram(url, ctl.signal);
+      texte = pub.legende; images = pub.images; video = pub.video; url = pub.lien;
+      if (!texte && !images.length) throw new ErreurRecette("La publication est vide. Ajoutez une capture d'écran.");
+    }
+    st.textContent = "Claude lit la publication… (10 à 40 secondes)";
+    let res;
+    try { res = await retranscrire({ cle: lire("cle-api"), modele: lire("modele") || "precis", url, texte, images, signal: ctl.signal }); }
+    catch (e) {
+      if (viaInstagram && video && e instanceof ErreurRecette && /Pas de recette/.test(e.message)) throw new ErreurRecette("La recette n'est pas écrite dans la description de cette vidéo : elle est sans doute dite à l'oral. Faites une capture de l'écran où elle s'affiche.");
+      throw e;
+    }
     const { photo: zoneAuto, ...recette } = res;
     const r = { ...recette, sourceUrl: /^https?:\/\//i.test(url) ? url : "", plateforme: plateforme(url), texteOriginal: texte.slice(0, 6000), favori: false, ajouteLe: new Date().toISOString(), auteur: { uid: utilisateur.uid, nom: moi().nom } };
     const id = await enregistrerRecette(r);
@@ -586,6 +632,10 @@ async function lancerRetranscription() {
     else if (zoneAuto) {
       // Claude a repéré la photo du plat sur une capture : on la découpe et on l'utilise (sinon la recette reste sans photo)
       try { await enregistrerPhoto(id, await decouper(images[zoneAuto.capture], zoneAuto)); message = `« ${r.titre} » rangée dans ${r.categorie}, avec la photo extraite de la capture.`; } catch {}
+    }
+    else if (viaInstagram && images[0]) {
+      // la première image d'une publication Instagram est en général la photo du plat
+      try { await enregistrerPhoto(id, images[0]); message = `« ${r.titre} » rangée dans ${r.categorie}, avec la photo de la publication.`; } catch {}
     }
     brouillon = { url: "", texte: "", images: [], photo: null };
     toast(message);
@@ -616,7 +666,7 @@ async function recupererPartage() {
       if (rep) { const b = await rep.blob(); brouillon.images.push(new File([b], `capture-${i}.jpg`, { type: b.type || "image/jpeg" })); }
     }
     for (const k of await cache.keys()) await cache.delete(k);
-    if (!infos.images && !reste) setTimeout(() => toast("Lien reçu. Ajoutez une capture de la recette ou collez son texte."), 600);
+    if (!infos.images && !reste && lien) brouillon.auto = true;
   } catch {}
 }
 
@@ -686,6 +736,13 @@ function vueReglages() {
       <div class="row"><button class="btn discret" id="export-json">💾 Sauvegarder (.json)</button><button class="btn discret" id="export-csv">📊 Exporter pour Excel (.csv)</button></div>
       <p class="statut" id="s-statut"></p>
     </div>
+    <div class="carton">
+      <h2 class="sec">Instagram</h2>
+      <p class="sous">Adresse de votre serveur Cloudflare : avec lui, il suffit de coller un lien Instagram (ou de faire Partager depuis Instagram) pour importer une recette. Réglage commun à toute la boîte.</p>
+      <div class="field"><label for="serveur">Adresse du serveur</label><input type="url" id="serveur" placeholder="https://….workers.dev" value="${esc(serveurInstagram())}" autocomplete="off"></div>
+      <div class="row"><button class="btn plein" id="serveur-ok">Enregistrer et tester</button></div>
+      <p class="statut" id="serveur-statut"></p>
+    </div>
     <div class="carton" id="partage"></div>
     <div class="carton">
       <h2 class="sec">Compte</h2>
@@ -719,6 +776,21 @@ function vueReglages() {
     await installerMiseAJour();
   };
   majPartage();
+  $("#serveur-ok").onclick = async () => {
+    const st = $("#serveur-statut"), adr = $("#serveur").value.trim().replace(/\/+$/, "");
+    if (adr && !/^https:\/\//.test(adr)) { st.className = "statut err"; st.textContent = "L'adresse doit commencer par https://"; return; }
+    st.className = "statut"; st.textContent = adr ? "Test du serveur…" : "";
+    if (adr) {
+      try {
+        const etat = await (await fetch(adr + "/etat", { cache: "no-store" })).json();
+        if (!etat.ok) throw new Error();
+        if (!etat.cleApify) { st.className = "statut err"; st.textContent = "Serveur joignable, mais la clé Apify n'y est pas encore enregistrée (variable APIFY_TOKEN)."; }
+        else { st.className = "statut ok"; st.textContent = "✔ Serveur joignable et clé Apify enregistrée."; }
+      } catch { st.className = "statut err"; st.textContent = "Serveur injoignable à cette adresse. Vérifiez-la (elle finit par .workers.dev)."; return; }
+    }
+    try { await updateDoc(docBoite(), { serveurInstagram: adr }); boite = { ...boite, serveurInstagram: adr }; if (!adr) { st.className = "statut"; st.textContent = "Adresse effacée."; } }
+    catch (err) { st.className = "statut err"; st.textContent = "Enregistrement impossible (" + err.code + ")."; }
+  };
   $("#modele").onchange = e => { ecrire("modele", e.target.value); toast("Réglage enregistré."); };
   $("#import").onchange = e => importer(e.target.files[0]);
   $("#export-json").onclick = () => telecharger("mes-recettes.json", JSON.stringify(recettes, null, 2), "application/json");

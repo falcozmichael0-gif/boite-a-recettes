@@ -1,8 +1,8 @@
 // Remplace Firebase pour tester l'interface sans réseau : base en mémoire (gardée dans localStorage d'un rechargement
 // à l'autre) et utilisateur choisi par localStorage « test-user » (u1 = Michael par défaut, u2 = Marie).
 const UTILISATEURS = {
-  u1: { uid: "u1", email: "michael@exemple.fr", displayName: "Michael Test", photoURL: "" },
-  u2: { uid: "u2", email: "marie@exemple.fr", displayName: "Marie Test", photoURL: "" },
+  u1: { uid: "u1", email: "michael@exemple.fr", displayName: "Michael Test", photoURL: "", getIdToken: async () => "jeton-test" },
+  u2: { uid: "u2", email: "marie@exemple.fr", displayName: "Marie Test", photoURL: "", getIdToken: async () => "jeton-test" },
 };
 const charger = () => { try { return new Map(JSON.parse(localStorage.getItem("test-base") || "null") || []); } catch { return new Map(); } };
 const base = charger();
